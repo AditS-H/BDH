@@ -1,0 +1,16 @@
+# BDH-Claude Wrapper Dependencies
+# Core dependencies for the BDH-enhanced Claude system
+
+# Anthropic Claude API
+anthropic>=0.39.0
+
+# Graph library for memory management
+networkx>=3.0
+
+# CLI framework
+click>=8.0
+
+# Environment variable management
+python-dotenv>=1.0
+
+# Additional utilities (already in stdlib: json, sqlite3)
