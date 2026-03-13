@@ -387,20 +387,55 @@ def run(ctx, command, stream, execute, no_verify, no_decompose):
 
 @main.command()
 @click.option('--session', '-s', help='Session name')
+@click.option('--classic', is_flag=True, help='Use classic REPL interface')
 @click.pass_context
-def repl(ctx, session):
+def repl(ctx, session, classic):
     """
-    Start an interactive REPL session.
+    Start an interactive REPL session (enhanced by default).
     
     Provides a persistent, stateful conversation with the AI.
+    Use --classic for the original REPL interface.
     """
-    from .repl import interactive_repl
-    
     config = ctx.obj['config']
     session_name = session or "repl"
     
     try:
-        interactive_repl(config, session_name, ctx.obj['verbose'])
+        if classic:
+            # Use original REPL
+            from .repl import interactive_repl
+            interactive_repl(config, session_name, ctx.obj['verbose'])
+        else:
+            # Use enhanced chat UI
+            try:
+                from claude_bdh_wrapper.cli.chat_ui import run_enhanced_repl
+                run_enhanced_repl(config, session_name, ctx.obj['verbose'])
+            except ImportError:
+                click.echo("Enhanced chat UI not available. Using classic REPL...")
+                from .repl import interactive_repl
+                interactive_repl(config, session_name, ctx.obj['verbose'])
+    except KeyboardInterrupt:
+        click.echo("\nGoodbye!")
+
+
+@main.command()
+@click.option('--session', '-s', help='Session name')
+@click.pass_context
+def chat(ctx, session):
+    """
+    Start the enhanced chat interface (same as repl).
+    
+    Provides a beautiful, chat-like terminal interface.
+    """
+    config = ctx.obj['config']
+    session_name = session or "repl"
+    
+    try:
+        from claude_bdh_wrapper.cli.chat_ui import run_enhanced_repl
+        run_enhanced_repl(config, session_name, ctx.obj['verbose'])
+    except ImportError as e:
+        click.echo(f"Error: Enhanced chat UI not available. {e}")
+        click.echo("Please install required packages: pip install rich prompt-toolkit yaspin pyfiglet")
+        sys.exit(1)
     except KeyboardInterrupt:
         click.echo("\nGoodbye!")
 

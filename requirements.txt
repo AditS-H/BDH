@@ -13,4 +13,13 @@ click>=8.0
 # Environment variable management
 python-dotenv>=1.0
 
+# Enhanced Terminal UI
+rich>=13.7.0
+prompt-toolkit>=3.0.43
+yaspin>=3.0.0
+pyfiglet>=1.0.2
+emoji>=2.10.0
+colorama>=0.4.6
+pygments>=2.17.0
+
 # Additional utilities (already in stdlib: json, sqlite3)
