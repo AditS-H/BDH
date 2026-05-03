@@ -87,7 +87,7 @@ class StateManager:
         self.db_path = Path(db_path)
         self.auto_save = auto_save
         self.max_history = max_history
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         
         # Current state
         self.current_session: Optional[Session] = None
