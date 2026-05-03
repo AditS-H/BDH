@@ -443,25 +443,60 @@ class StateManager:
             for row in rows
         ]
     
-    def get_context_summary(self, max_interactions: int = 5) -> str:
+    def _score_interaction_for_query(self, interaction: Interaction, query: str, recency_rank: int) -> float:
+        """Score interaction relevance for query-aware retrieval."""
+        query_lower = query.lower().strip()
+        if not query_lower:
+            return 0.0
+
+        text = f"{interaction.command}\n{interaction.response[:1200]}".lower()
+        query_words = [w for w in query_lower.replace("-", " ").replace("_", " ").split() if len(w) > 2]
+        if not query_words:
+            query_words = [query_lower]
+
+        overlap = sum(1 for word in query_words if word in text)
+        overlap_score = overlap / max(len(query_words), 1)
+        phrase_bonus = 0.25 if query_lower in text else 0.0
+        recency_bonus = max(0.0, 0.2 - (recency_rank * 0.01))
+        return overlap_score + phrase_bonus + recency_bonus
+
+    def get_context_summary(self, max_interactions: int = 5, query: Optional[str] = None) -> str:
         """
         Get a summary of recent context for prompt injection.
         
         Args:
-            max_interactions: Maximum recent interactions to include
+            max_interactions: Maximum interactions to include
+            query: Optional user query for query-aware retrieval
             
         Returns:
             Formatted context string
         """
         parts = []
         
-        # Graph summary
-        graph_summary = self.memory_graph.get_summary()
+        # Graph summary (query-aware when available)
+        if query and query.strip():
+            graph_summary = self.memory_graph.get_query_summary(query=query)
+        else:
+            graph_summary = self.memory_graph.get_summary()
         if graph_summary:
             parts.append(graph_summary)
         
-        # Recent interactions
-        interactions = self.get_interactions(limit=max_interactions)
+        # Interactions (query-relevant when query provided)
+        interactions = self.get_interactions(limit=max(max_interactions * 6, 20))
+        if query and query.strip():
+            scored = [
+                (self._score_interaction_for_query(interaction, query, idx), interaction)
+                for idx, interaction in enumerate(interactions)
+            ]
+            scored = [item for item in scored if item[0] > 0]
+            scored.sort(key=lambda x: x[0], reverse=True)
+            selected = [interaction for _, interaction in scored[:max_interactions]]
+            if not selected:
+                selected = interactions[:max_interactions]
+            interactions = selected
+        else:
+            interactions = interactions[:max_interactions]
+
         if interactions:
             parts.append("\n## Recent Conversation History")
             for interaction in reversed(interactions):

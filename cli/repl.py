@@ -7,6 +7,7 @@ conversational AI interactions with memory persistence.
 
 import sys
 import os
+import asyncio
 from pathlib import Path
 from typing import Optional, List
 
@@ -24,7 +25,7 @@ from claude_bdh_wrapper.core.verifier import Verifier
 from claude_bdh_wrapper.core.concept_extractor import ConceptExtractor
 from claude_bdh_wrapper.utils.config import Config
 from claude_bdh_wrapper.utils.logger import setup_logger
-from claude_bdh_wrapper.utils.code_executor import CodeExecutor
+from claude_bdh_wrapper.utils.code_executor import CodeExecutor, ExecutionPolicy
 
 
 class REPLSession:
@@ -111,9 +112,13 @@ class REPLSession:
         
         # Initialize components
         self.decomposer = TaskDecomposer(claude_client=self.claude)
-        self.verifier = Verifier(claude_client=self.claude)
+        self.executor = CodeExecutor(
+            timeout=config.execution_timeout,
+            working_dir=config.data_dir,
+            policy=ExecutionPolicy(allow_network=config.execution_allow_network),
+        )
+        self.verifier = Verifier(claude_client=self.claude, code_executor=self.executor)
         self.extractor = ConceptExtractor(claude_client=self.claude)
-        self.executor = CodeExecutor(working_dir=config.data_dir)
         
         # Command history
         self.history: List[str] = []
@@ -262,18 +267,17 @@ class REPLSession:
             return True
         
         # Get context
-        context = self.state_manager.get_context_summary()
+        context = self.state_manager.get_context_summary(query=user_input)
         
         # Process with Claude
         try:
             if self.streaming:
                 print("\n\033[32m", end="")  # Green for AI response
-                response_parts = []
-                for chunk in self.claude.stream(user_input, context):
-                    print(chunk, end="", flush=True)
-                    response_parts.append(chunk)
+                if self.config.async_streaming:
+                    response = asyncio.run(self._collect_async_stream(user_input, context))
+                else:
+                    response = self._collect_sync_stream(user_input, context)
                 print("\033[0m\n")  # Reset color
-                response = "".join(response_parts)
             else:
                 print("\n⏳ Processing...", end="\r")
                 api_response = self.claude.call(user_input, context)
@@ -312,6 +316,20 @@ class REPLSession:
                 traceback.print_exc()
         
         return True
+
+    async def _collect_async_stream(self, prompt: str, context: str) -> str:
+        parts = []
+        async for chunk in self.claude.astream(prompt, context):
+            print(chunk, end="", flush=True)
+            parts.append(chunk)
+        return "".join(parts)
+
+    def _collect_sync_stream(self, prompt: str, context: str) -> str:
+        parts = []
+        for chunk in self.claude.stream(prompt, context):
+            print(chunk, end="", flush=True)
+            parts.append(chunk)
+        return "".join(parts)
     
     def execute_code_in_response(self, response: str):
         """Execute code blocks in the response."""

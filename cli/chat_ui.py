@@ -4,6 +4,7 @@ Enhanced REPL with beautiful chat-like interface.
 
 import sys
 import os
+import asyncio
 from pathlib import Path
 from datetime import datetime
 from typing import Optional
@@ -20,7 +21,7 @@ from claude_bdh_wrapper.core.verifier import Verifier
 from claude_bdh_wrapper.core.concept_extractor import ConceptExtractor
 from claude_bdh_wrapper.utils.config import Config
 from claude_bdh_wrapper.utils.logger import setup_logger
-from claude_bdh_wrapper.utils.code_executor import CodeExecutor
+from claude_bdh_wrapper.utils.code_executor import CodeExecutor, ExecutionPolicy
 
 # Import enhanced CLI components
 from claude_bdh_wrapper.cli.components.banner import show_welcome, show_session_info
@@ -110,9 +111,16 @@ class EnhancedREPL:
         
         # Initialize other components
         self.task_decomposer = TaskDecomposer(self.claude)
-        self.verifier = Verifier(self.claude)
-        self.concept_extractor = ConceptExtractor()
-        self.code_executor = CodeExecutor()
+        self.code_executor = CodeExecutor(
+            timeout=config.execution_timeout,
+            working_dir=config.data_dir,
+            policy=ExecutionPolicy(allow_network=config.execution_allow_network),
+        )
+        self.verifier = Verifier(self.claude, code_executor=self.code_executor)
+        self.concept_extractor = ConceptExtractor(
+            claude_client=self.claude,
+            use_claude=config.extract_concepts,
+        )
         
         # Create input session
         self.input_session = create_input_session()
@@ -143,6 +151,9 @@ class EnhancedREPL:
             self.show_help()
         
         elif command == '/clear':
+            if self.claude:
+                self.claude.clear_history()
+            self.state_manager.memory_graph.clear()
             console.clear()
             show_welcome()
             show_success("Conversation cleared")
@@ -158,7 +169,7 @@ class EnhancedREPL:
                 "Interactions": session.interaction_count,
                 "Concepts": self.state_manager.memory_graph.node_count,
                 "Connections": self.state_manager.memory_graph.edge_count,
-                "Created": session.created_at.strftime("%Y-%m-%d %H:%M:%S"),
+                "Created": session.created_at,
             }
             show_stats(stats)
         
@@ -200,39 +211,58 @@ class EnhancedREPL:
             time.sleep(0.5)  # Brief pause for effect
             
             try:
+                context = self.state_manager.get_context_summary(query=user_input)
+
                 # Get response from Claude
                 if self.streaming:
-                    # Streaming response
-                    full_response = ""
-                    
-                    for chunk in self.claude.send_message_stream(user_input):
-                        full_response += chunk
-                    
-                    # Render the complete response
+                    if self.config.async_streaming:
+                        full_response = asyncio.run(self._collect_async_stream(user_input, context))
+                    else:
+                        full_response = "".join(self.claude.stream(user_input, context))
                     render_ai_message(full_response, streaming=False)
                     self.last_response = full_response
                     
                 else:
-                    # Non-streaming response
-                    response = self.claude.send_message(user_input)
-                    render_ai_message(response)
-                    self.last_response = response
+                    response = self.claude.call(user_input, context)
+                    if not response.success:
+                        raise RuntimeError(response.error or "Claude call failed")
+                    render_ai_message(response.content)
+                    self.last_response = response.content
+
+                if self.config.verify_outputs and self.last_response:
+                    verification = self.verifier.verify(self.last_response, user_input, context)
+                    if not verification.passed:
+                        show_warning(
+                            f"Verification flagged {len(verification.issues)} issue(s): "
+                            f"{verification.status.value}"
+                        )
                 
                 # Extract concepts
-                concepts = self.concept_extractor.extract(user_input + "\n" + (self.last_response or ""))
-                
-                # Update memory graph
-                for concept in concepts:
-                    self.state_manager.memory_graph.add_node(concept, importance=0.5)
+                extraction = self.concept_extractor.extract(self.last_response or "", context)
+                self.state_manager.memory_graph.update_from_concepts(
+                    [c.text for c in extraction.concepts],
+                    [(r.source, r.target, r.relation_type) for r in extraction.relations],
+                    context_node=user_input[:50],
+                )
                 
                 # Save interaction
-                self.state_manager.save_interaction(user_input, self.last_response or "")
+                self.state_manager.record_interaction(
+                    command=user_input,
+                    response=self.last_response or "",
+                    verified=self.config.verify_outputs,
+                )
                 
             except Exception as e:
                 show_error(f"Error: {str(e)}")
                 self.logger.error(f"Error processing message: {e}", exc_info=True)
         
         console.print()
+
+    async def _collect_async_stream(self, user_input: str, context: str) -> str:
+        parts = []
+        async for chunk in self.claude.astream(user_input, context):
+            parts.append(chunk)
+        return "".join(parts)
     
     def run(self):
         """Run the enhanced REPL."""

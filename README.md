@@ -10,9 +10,11 @@ This project implements [Baby Dragon Hatchling (BDH)](https://github.com/pathway
 - **🔗 Hebbian Learning**: Connections strengthen based on co-activation patterns ("neurons that fire together wire together")
 - **✂️ Task Decomposition**: Automatically breaks complex commands into manageable subtasks
 - **✅ Output Verification**: Checks responses for hallucinations, code errors, and inconsistencies
+- **🎯 Query-Aware Retrieval**: RAG-like context selection using lexical match + graph relevance + related-node expansion
 - **💾 State Persistence**: SQLite-based storage for sessions, interactions, and graph snapshots
 - **🖥️ Interactive REPL**: Rich command-line interface with streaming output
-- **⚡ Code Execution**: Safely execute generated code for verification
+- **⚡ Hardened Multi-Language Code Execution**: Policy-guarded execution in isolated temp workspaces with runtime/tool checks
+- **🌊 Async Streaming Support**: Async streaming path for smoother real-time output handling
 
 ## 🚀 Quick Start
 
@@ -63,6 +65,15 @@ python bdh.py run -s "write a Python function to sort a list"
 python bdh.py run -x "write a hello world program in Python"
 ```
 
+#### Ingest a Repository into Memory (RAG Training)
+```bash
+python bdh.py ingest-repo https://github.com/owner/repo
+```
+
+```bash
+python bdh.py ingest-repo E:\path\to\local\repo
+```
+
 ## 📁 Project Structure
 
 ```
@@ -79,7 +90,8 @@ claude_bdh_wrapper/
 │   ├── claude_client.py    # Anthropic API wrapper with BDH prompting
 │   ├── task_decomposer.py  # Task breakdown and dependency tracking
 │   ├── verifier.py         # Hallucination and error detection
-│   └── concept_extractor.py # NLP-based concept and relation extraction
+│   ├── concept_extractor.py # NLP-based concept and relation extraction
+│   └── repo_ingestor.py    # Repository ingestion into memory graph
 │
 ├── utils/              # Utilities
 │   ├── config.py          # Configuration management
@@ -183,8 +195,32 @@ if not result.passed:
 | `BDH_DECAY_RATE` | Edge decay rate | `0.01` |
 | `BDH_DB_FILE` | State database filename | `bdh_state.db` |
 | `BDH_VERIFY_OUTPUTS` | Enable verification | `true` |
+| `BDH_ASYNC_STREAMING` | Enable async streaming path | `true` |
+| `BDH_EXEC_TIMEOUT` | Code execution timeout (seconds) | `30` |
+| `BDH_EXEC_ALLOW_NETWORK` | Allow network calls in code execution | `false` |
 | `BDH_VERBOSE` | Verbose logging | `false` |
 | `BDH_DEBUG` | Debug mode | `false` |
+
+## 💻 Supported Execution Languages
+
+Code execution now supports these primary language runtimes (when installed on your machine):
+
+- Python
+- JavaScript
+- TypeScript
+- Bash
+- PowerShell
+- Go
+- Rust
+- Java
+- C#
+- C
+- C++
+- Ruby
+- PHP
+- Kotlin
+- Swift
+- R
 
 ### Programmatic Configuration
 
@@ -255,10 +291,9 @@ For a simple REST API, we'll need:
 
 ### Planned Improvements
 
-- [ ] Code execution sandboxing with Docker
+- [ ] Container-level sandboxing (Docker/VM isolation)
 - [ ] Multi-model support (OpenAI, local models)
 - [ ] Graph visualization UI
-- [ ] Async streaming support
 - [ ] Plugin system for custom extractors
 
 ## 📄 License

@@ -7,16 +7,18 @@ including prompt construction, response parsing, and error handling.
 
 import os
 import time
+import asyncio
 from typing import Optional, List, Dict, Any, Callable
 from dataclasses import dataclass, field
 import json
 
 try:
-    from anthropic import Anthropic, APIError, RateLimitError, APIConnectionError
+    from anthropic import Anthropic, AsyncAnthropic, APIError, RateLimitError, APIConnectionError
     ANTHROPIC_AVAILABLE = True
 except ImportError:
     ANTHROPIC_AVAILABLE = False
     Anthropic = None
+    AsyncAnthropic = None
     APIError = Exception
     RateLimitError = Exception
     APIConnectionError = Exception
@@ -115,6 +117,7 @@ Current session context will be provided in user messages when available."""
         self.timeout = timeout
         
         self.client = Anthropic(api_key=self.api_key)
+        self.async_client = AsyncAnthropic(api_key=self.api_key) if AsyncAnthropic else None
         
         # Conversation history
         self.messages: List[Message] = []
@@ -191,6 +194,23 @@ Output as JSON with format:
         parts.append(prompt)
         
         return "".join(parts)
+
+    def _build_messages(self, full_prompt: str, include_history: bool) -> List[Dict[str, str]]:
+        """Build Claude message payload."""
+        messages: List[Dict[str, str]] = []
+        if include_history:
+            messages.extend([m.to_dict() for m in self.messages[-10:]])
+        messages.append({"role": "user", "content": full_prompt})
+        return messages
+
+    def _record_success(self, response: APIResponse, prompt: str):
+        """Record successful call metrics/history."""
+        self.stats["total_calls"] += 1
+        self.stats["total_input_tokens"] += response.input_tokens
+        self.stats["total_output_tokens"] += response.output_tokens
+        self.stats["total_latency"] += response.latency
+        self.messages.append(Message("user", prompt))
+        self.messages.append(Message("assistant", response.content))
     
     def call(
         self,
@@ -221,10 +241,7 @@ Output as JSON with format:
         full_prompt = self._build_prompt_with_context(prompt, context, task_type)
         
         # Build messages list
-        messages = []
-        if include_history:
-            messages.extend([m.to_dict() for m in self.messages[-10:]])  # Last 10 messages
-        messages.append({"role": "user", "content": full_prompt})
+        messages = self._build_messages(full_prompt, include_history)
         
         # API call with retries
         last_error = None
@@ -255,15 +272,7 @@ Output as JSON with format:
                     latency=latency
                 )
                 
-                # Update stats
-                self.stats["total_calls"] += 1
-                self.stats["total_input_tokens"] += api_response.input_tokens
-                self.stats["total_output_tokens"] += api_response.output_tokens
-                self.stats["total_latency"] += latency
-                
-                # Update history
-                self.messages.append(Message("user", prompt))
-                self.messages.append(Message("assistant", content))
+                self._record_success(api_response, prompt)
                 
                 return api_response
                 
@@ -298,6 +307,86 @@ Output as JSON with format:
             latency=0,
             success=False,
             error=last_error
+        )
+
+    async def acall(
+        self,
+        prompt: str,
+        context: Optional[str] = None,
+        task_type: Optional[str] = None,
+        system_prompt: Optional[str] = None,
+        include_history: bool = False,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+    ) -> APIResponse:
+        """
+        Async API call.
+
+        Falls back to thread-wrapped sync calls if async client is unavailable.
+        """
+        if not self.async_client:
+            return await asyncio.to_thread(
+                self.call,
+                prompt,
+                context,
+                task_type,
+                system_prompt,
+                include_history,
+                max_tokens,
+                temperature,
+            )
+
+        full_prompt = self._build_prompt_with_context(prompt, context, task_type)
+        messages = self._build_messages(full_prompt, include_history)
+
+        last_error = None
+        for attempt in range(self.max_retries):
+            try:
+                start_time = time.time()
+                response = await self.async_client.messages.create(
+                    model=self.model,
+                    max_tokens=max_tokens or self.max_tokens,
+                    temperature=temperature if temperature is not None else self.temperature,
+                    system=system_prompt or self.BDH_SYSTEM_PROMPT,
+                    messages=messages,
+                )
+                latency = time.time() - start_time
+                content = response.content[0].text if response.content else ""
+                api_response = APIResponse(
+                    content=content,
+                    model=response.model,
+                    input_tokens=response.usage.input_tokens,
+                    output_tokens=response.usage.output_tokens,
+                    stop_reason=response.stop_reason,
+                    latency=latency,
+                )
+                self._record_success(api_response, prompt)
+                return api_response
+            except RateLimitError as error:
+                last_error = str(error)
+                await asyncio.sleep((2**attempt) * 1.0)
+            except APIConnectionError as error:
+                last_error = str(error)
+                await asyncio.sleep((2**attempt) * 0.5)
+            except APIError as error:
+                last_error = str(error)
+                self.stats["errors"] += 1
+                break
+            except Exception as error:
+                last_error = str(error)
+                self.stats["errors"] += 1
+                break
+
+        self.stats["errors"] += 1
+        return APIResponse(
+            content="",
+            model=self.model,
+            input_tokens=0,
+            output_tokens=0,
+            stop_reason="error",
+            latency=0,
+            success=False,
+            error=last_error,
         )
     
     def call_for_json(
@@ -362,7 +451,8 @@ Output as JSON with format:
         self,
         prompt: str,
         context: Optional[str] = None,
-        callback: Optional[Callable[[str], None]] = None
+        callback: Optional[Callable[[str], None]] = None,
+        include_history: bool = False,
     ):
         """
         Stream response from Claude.
@@ -376,13 +466,14 @@ Output as JSON with format:
             Response chunks
         """
         full_prompt = self._build_prompt_with_context(prompt, context)
+        messages = self._build_messages(full_prompt, include_history)
         
         try:
             with self.client.messages.stream(
                 model=self.model,
                 max_tokens=self.max_tokens,
                 system=self.BDH_SYSTEM_PROMPT,
-                messages=[{"role": "user", "content": full_prompt}]
+                messages=messages
             ) as stream:
                 full_response = ""
                 for text in stream.text_stream:
@@ -398,6 +489,49 @@ Output as JSON with format:
         except Exception as e:
             self.stats["errors"] += 1
             error_msg = f"Stream error: {str(e)}"
+            if callback:
+                callback(error_msg)
+            yield error_msg
+
+    async def astream(
+        self,
+        prompt: str,
+        context: Optional[str] = None,
+        callback: Optional[Callable[[str], None]] = None,
+        include_history: bool = False,
+    ):
+        """
+        Async stream response from Claude.
+
+        Falls back to sync stream if async client is unavailable.
+        """
+        if not self.async_client:
+            for chunk in self.stream(prompt, context=context, callback=callback, include_history=include_history):
+                yield chunk
+            return
+
+        full_prompt = self._build_prompt_with_context(prompt, context)
+        messages = self._build_messages(full_prompt, include_history)
+
+        try:
+            async with self.async_client.messages.stream(
+                model=self.model,
+                max_tokens=self.max_tokens,
+                system=self.BDH_SYSTEM_PROMPT,
+                messages=messages,
+            ) as stream:
+                full_response = ""
+                async for text in stream.text_stream:
+                    full_response += text
+                    if callback:
+                        callback(text)
+                    yield text
+
+                self.messages.append(Message("user", prompt))
+                self.messages.append(Message("assistant", full_response))
+        except Exception as error:
+            self.stats["errors"] += 1
+            error_msg = f"Stream error: {error}"
             if callback:
                 callback(error_msg)
             yield error_msg

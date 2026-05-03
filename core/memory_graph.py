@@ -477,6 +477,76 @@ class MemoryGraph:
         
         results.sort(key=lambda x: x[1], reverse=True)
         return results[:top_k]
+
+    def get_query_summary(
+        self,
+        query: str,
+        max_nodes: int = 12,
+        max_edges_per_node: int = 4,
+        related_per_seed: int = 4,
+    ) -> str:
+        """
+        Query-aware retrieval summary for prompt injection.
+
+        This combines lexical search hits, graph centrality, node activation, and
+        related-node propagation for higher quality retrieval context.
+        """
+        if self.node_count == 0:
+            return "No prior state. This is a fresh session."
+
+        query = (query or "").strip()
+        if not query:
+            return self.get_summary(max_nodes=max_nodes, max_edges_per_node=max_edges_per_node)
+
+        seeds = self.search(query, top_k=max_nodes * 4)
+        if not seeds:
+            return self.get_summary(max_nodes=max_nodes, max_edges_per_node=max_edges_per_node)
+
+        try:
+            pagerank = nx.pagerank(self.graph, alpha=0.85)
+            max_pr = max(pagerank.values()) if pagerank else 1.0
+        except Exception:
+            pagerank = {}
+            max_pr = 1.0
+
+        scored: Dict[str, float] = {}
+        for node_id, lexical_score in seeds:
+            activation = self.graph.nodes[node_id].get("activation", 1.0)
+            activation_norm = max(0.0, min(1.0, activation))
+            pr_norm = pagerank.get(node_id, 0.0) / max_pr if max_pr else 0.0
+            combined = (0.55 * lexical_score) + (0.25 * pr_norm) + (0.20 * activation_norm)
+            scored[node_id] = max(scored.get(node_id, 0.0), combined)
+
+            for related_node, rel_score, _ in self.get_related_nodes(
+                node_id, depth=2, max_results=related_per_seed
+            ):
+                propagated = (0.55 * combined) + (0.45 * rel_score)
+                scored[related_node] = max(scored.get(related_node, 0.0), propagated)
+
+        ranked = sorted(scored.items(), key=lambda x: x[1], reverse=True)[:max_nodes]
+        ranked_ids = {node_id for node_id, _ in ranked}
+
+        lines = ["## Retrieved Context (Query-Aware Memory)"]
+        lines.append(f'Query: "{query}"')
+        lines.append(f"Selected: {len(ranked)} nodes from {self.node_count} total concepts\n")
+
+        for node_id, score in ranked:
+            node_data = self.graph.nodes[node_id]
+            node_type = node_data.get("node_type", "concept")
+            lines.append(f"### {node_id} [{node_type}] (score: {score:.3f})")
+
+            edges = []
+            for target in self.graph.successors(node_id):
+                weight = self.graph[node_id][target].get("weight", 0.0)
+                relation_type = self.graph[node_id][target].get("relation_type", "related_to")
+                priority = 1 if target in ranked_ids else 0
+                edges.append((priority, weight, target, relation_type))
+
+            edges.sort(key=lambda x: (x[0], x[1]), reverse=True)
+            for _, weight, target, relation_type in edges[:max_edges_per_node]:
+                lines.append(f"  → {target} ({relation_type}, w={weight:.3f})")
+
+        return "\n".join(lines)
     
     def to_dict(self) -> dict:
         """Serialize graph to dictionary."""

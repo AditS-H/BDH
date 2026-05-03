@@ -68,6 +68,9 @@ class Config:
     verify_outputs: bool = True
     decompose_tasks: bool = True
     extract_concepts: bool = True
+    async_streaming: bool = True
+    execution_timeout: int = 30
+    execution_allow_network: bool = False
     verbose: bool = False
     debug: bool = False
     
@@ -107,6 +110,12 @@ class Config:
         # Behavior settings
         if os.getenv("BDH_VERIFY_OUTPUTS"):
             self.verify_outputs = os.getenv("BDH_VERIFY_OUTPUTS").lower() == "true"
+        if os.getenv("BDH_ASYNC_STREAMING"):
+            self.async_streaming = os.getenv("BDH_ASYNC_STREAMING").lower() == "true"
+        if os.getenv("BDH_EXEC_TIMEOUT"):
+            self.execution_timeout = int(os.getenv("BDH_EXEC_TIMEOUT"))
+        if os.getenv("BDH_EXEC_ALLOW_NETWORK"):
+            self.execution_allow_network = os.getenv("BDH_EXEC_ALLOW_NETWORK").lower() == "true"
         if os.getenv("BDH_VERBOSE"):
             self.verbose = os.getenv("BDH_VERBOSE").lower() == "true"
         if os.getenv("BDH_DEBUG"):
@@ -155,7 +164,16 @@ class Config:
                 if hasattr(self.state, key):
                     setattr(self.state, key, value)
         
-        for key in ["verify_outputs", "decompose_tasks", "extract_concepts", "verbose", "debug"]:
+        for key in [
+            "verify_outputs",
+            "decompose_tasks",
+            "extract_concepts",
+            "async_streaming",
+            "execution_timeout",
+            "execution_allow_network",
+            "verbose",
+            "debug",
+        ]:
             if key in data:
                 setattr(self, key, data[key])
     
@@ -185,6 +203,9 @@ class Config:
             "verify_outputs": self.verify_outputs,
             "decompose_tasks": self.decompose_tasks,
             "extract_concepts": self.extract_concepts,
+            "async_streaming": self.async_streaming,
+            "execution_timeout": self.execution_timeout,
+            "execution_allow_network": self.execution_allow_network,
             "verbose": self.verbose,
             "debug": self.debug
         }
@@ -209,6 +230,9 @@ class Config:
         
         if self.hebbian.learning_rate <= 0:
             errors.append("learning_rate must be positive")
+
+        if self.execution_timeout < 1:
+            errors.append("execution_timeout must be positive")
         
         if errors:
             raise ValueError(f"Configuration errors: {', '.join(errors)}")

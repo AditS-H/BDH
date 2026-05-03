@@ -14,6 +14,7 @@ from .core.claude_client import ClaudeClient
 from .core.task_decomposer import TaskDecomposer
 from .core.verifier import Verifier
 from .core.concept_extractor import ConceptExtractor
+from .core.repo_ingestor import RepoIngestor
 
 __all__ = [
     "MemoryGraph",
@@ -21,5 +22,6 @@ __all__ = [
     "ClaudeClient",
     "TaskDecomposer",
     "Verifier",
-    "ConceptExtractor"
+    "ConceptExtractor",
+    "RepoIngestor",
 ]

@@ -10,6 +10,8 @@ from typing import List, Dict, Any, Optional, Tuple
 from dataclasses import dataclass, field
 from enum import Enum
 
+from claude_bdh_wrapper.utils.code_executor import CodeExecutor
+
 
 class VerificationStatus(Enum):
     """Verification result status."""
@@ -126,7 +128,8 @@ class Verifier:
         self,
         claude_client=None,
         use_claude: bool = True,
-        strict_mode: bool = False
+        strict_mode: bool = False,
+        code_executor: Optional[CodeExecutor] = None,
     ):
         """
         Initialize the verifier.
@@ -139,6 +142,7 @@ class Verifier:
         self.claude_client = claude_client
         self.use_claude = use_claude and claude_client is not None
         self.strict_mode = strict_mode
+        self.code_executor = code_executor or CodeExecutor(timeout=10, max_output_size=5000)
     
     def verify(
         self,
@@ -188,6 +192,8 @@ class Verifier:
             if claude_result:
                 issues.extend(claude_result.get("issues", []))
                 suggestions.extend(claude_result.get("suggestions", []))
+
+        issues = self._deduplicate_issues(issues)
         
         # Determine status
         status = self._determine_status(issues)
@@ -203,7 +209,7 @@ class Verifier:
             metadata={
                 "output_type": output_type,
                 "output_length": len(output),
-                "checks_performed": ["patterns", "code", "uncertainty", "consistency"]
+                "checks_performed": ["patterns", "code", "syntax_security", "uncertainty", "consistency"]
             }
         )
     
@@ -241,17 +247,26 @@ class Verifier:
                         location=match.group(0)[:50]
                     ))
         
-        # Check for syntax errors (basic)
+        # Check extracted code blocks with language-aware syntax + safety checks
         code_blocks = self._extract_code_blocks(output)
         for lang, code in code_blocks:
-            if lang == "python":
-                syntax_error = self._check_python_syntax(code)
-                if syntax_error:
-                    issues.append(Issue(
-                        severity="high",
-                        category="code_error",
-                        description=f"Python syntax error: {syntax_error}"
-                    ))
+            normalized = self.code_executor.normalize_language(lang) or self.code_executor.detect_language(code)
+
+            policy_violations = self.code_executor.check_safety(code, normalized)
+            for violation in policy_violations:
+                issues.append(Issue(
+                    severity="high",
+                    category="security",
+                    description=f"Unsafe code pattern in {normalized} block: {violation}",
+                ))
+
+            is_valid, error_message = self.code_executor.validate_syntax(code, normalized)
+            if not is_valid:
+                issues.append(Issue(
+                    severity="high",
+                    category="code_error",
+                    description=f"{normalized} syntax/validation error: {error_message}",
+                ))
         
         return issues
     
@@ -445,7 +460,7 @@ Respond with JSON:
     
     def _extract_code_blocks(self, text: str) -> List[Tuple[str, str]]:
         """Extract code blocks from text."""
-        pattern = r'```(\w*)\n(.*?)```'
+        pattern = r'```([\w#+.\-]*)\n(.*?)```'
         matches = re.findall(pattern, text, re.DOTALL)
         
         results = []
@@ -455,6 +470,18 @@ Respond with JSON:
             results.append((lang.lower(), code.strip()))
         
         return results
+
+    def _deduplicate_issues(self, issues: List[Issue]) -> List[Issue]:
+        """Deduplicate issues with same severity/category/description/location."""
+        seen = set()
+        unique = []
+        for issue in issues:
+            key = (issue.severity, issue.category, issue.description, issue.location)
+            if key in seen:
+                continue
+            seen.add(key)
+            unique.append(issue)
+        return unique
     
     def _check_python_syntax(self, code: str) -> Optional[str]:
         """Check Python code for syntax errors."""

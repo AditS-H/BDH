@@ -9,6 +9,7 @@ import sys
 import os
 import json
 import time
+import asyncio
 from pathlib import Path
 from typing import Optional
 
@@ -27,9 +28,10 @@ from claude_bdh_wrapper.core.claude_client import ClaudeClient
 from claude_bdh_wrapper.core.task_decomposer import TaskDecomposer, TaskStatus
 from claude_bdh_wrapper.core.verifier import Verifier
 from claude_bdh_wrapper.core.concept_extractor import ConceptExtractor
+from claude_bdh_wrapper.core.repo_ingestor import RepoIngestor
 from claude_bdh_wrapper.utils.config import Config, get_config
 from claude_bdh_wrapper.utils.logger import setup_logger, get_logger
-from claude_bdh_wrapper.utils.code_executor import CodeExecutor
+from claude_bdh_wrapper.utils.code_executor import CodeExecutor, ExecutionPolicy
 
 
 class BDHEngine:
@@ -99,21 +101,23 @@ class BDHEngine:
             use_claude=self.config.decompose_tasks and self.claude is not None
         )
         
+        self.executor = CodeExecutor(
+            timeout=self.config.execution_timeout,
+            working_dir=self.config.data_dir,
+            policy=ExecutionPolicy(allow_network=self.config.execution_allow_network),
+        )
+
         self.verifier = Verifier(
             claude_client=self.claude,
-            use_claude=self.config.verify_outputs and self.claude is not None
+            use_claude=self.config.verify_outputs and self.claude is not None,
+            code_executor=self.executor,
         )
-        
+
         self.extractor = ConceptExtractor(
             claude_client=self.claude,
             use_claude=self.config.extract_concepts and self.claude is not None
         )
-        
-        self.executor = CodeExecutor(
-            timeout=30,
-            working_dir=self.config.data_dir
-        )
-    
+
     def process_command(
         self,
         command: str,
@@ -138,7 +142,7 @@ class BDHEngine:
         self.logger.info(f"Processing command: {command[:50]}...")
         
         # Get context from state
-        context = self.state_manager.get_context_summary()
+        context = self.state_manager.get_context_summary(query=command)
         
         # Decompose if complex
         if self.config.decompose_tasks:
@@ -152,6 +156,27 @@ class BDHEngine:
         
         # Simple command - direct processing
         return self._process_single(command, context, stream, execute_code)
+
+    async def _collect_async_stream(self, prompt: str, context: str) -> str:
+        """Collect async stream response while printing chunks live."""
+        parts = []
+        async for chunk in self.claude.astream(prompt, context):
+            print(chunk, end="", flush=True)
+            parts.append(chunk)
+        print()
+        return "".join(parts)
+
+    def _collect_stream(self, prompt: str, context: str) -> str:
+        """Collect streaming response using configured sync/async path."""
+        if self.config.async_streaming:
+            return asyncio.run(self._collect_async_stream(prompt, context))
+
+        parts = []
+        for chunk in self.claude.stream(prompt, context):
+            print(chunk, end="", flush=True)
+            parts.append(chunk)
+        print()
+        return "".join(parts)
     
     def _process_single(
         self,
@@ -162,12 +187,7 @@ class BDHEngine:
     ) -> str:
         """Process a single command."""
         if stream:
-            output_parts = []
-            for chunk in self.claude.stream(command, context):
-                print(chunk, end="", flush=True)
-                output_parts.append(chunk)
-            print()  # Newline
-            output = "".join(output_parts)
+            output = self._collect_stream(command, context)
         else:
             response = self.claude.call(command, context)
             if not response.success:
@@ -245,18 +265,14 @@ class BDHEngine:
             output_parts.append("-" * 40 + "\n")
             
             # Process subtask
-            task_prompt = f"Task: {next_task.title}\nDescription: {next_task.description}\n\nPrevious context:\n{context}"
+            task_context = self.state_manager.get_context_summary(query=next_task.title)
+            task_prompt = f"Task: {next_task.title}\nDescription: {next_task.description}\n\nPrevious context:\n{task_context}\n\nWorking notes:\n{context[-3000:]}"
             
             try:
                 if stream:
-                    task_output_parts = []
-                    for chunk in self.claude.stream(task_prompt, context):
-                        print(chunk, end="", flush=True)
-                        task_output_parts.append(chunk)
-                    print()
-                    task_output = "".join(task_output_parts)
+                    task_output = self._collect_stream(task_prompt, task_context)
                 else:
-                    response = self.claude.call(task_prompt, context)
+                    response = self.claude.call(task_prompt, task_context)
                     if not response.success:
                         task_output = f"Error: {response.error}"
                         self.decomposer.update_task_status(
@@ -383,6 +399,82 @@ def run(ctx, command, stream, execute, no_verify, no_decompose):
         if ctx.obj['verbose']:
             import traceback
             traceback.print_exc()
+
+
+@main.command(name='ingest-repo')
+@click.argument('source', required=True)
+@click.option('--clone-root', type=click.Path(file_okay=False, path_type=Path), default=None,
+              help='Directory where git repositories are cloned')
+@click.option('--max-files', type=int, default=800, show_default=True, help='Maximum files to ingest')
+@click.option('--max-file-size', type=int, default=250000, show_default=True,
+              help='Skip files larger than this many bytes')
+@click.option('--max-chars', type=int, default=60000, show_default=True,
+              help='Max characters read per file')
+@click.option('--use-claude/--no-claude', default=False, show_default=True,
+              help='Use Claude-assisted extraction while ingesting')
+@click.pass_context
+def ingest_repo(ctx, source, clone_root, max_files, max_file_size, max_chars, use_claude):
+    """
+    Ingest a repository into BDH memory graph.
+
+    SOURCE can be a local path or a git URL.
+    """
+    config = ctx.obj['config']
+    clone_root = clone_root or (config.data_dir / "repos")
+
+    db_path = config.data_dir / config.state.db_file
+    state_manager = StateManager(
+        db_path=str(db_path),
+        auto_save=config.state.auto_save,
+        max_history=config.state.max_history,
+    )
+
+    try:
+        if state_manager.load_latest_session() is None:
+            state_manager.create_session(name="repo_ingestion")
+
+        claude_client = None
+        if use_claude:
+            if not config.api_key:
+                click.echo("Warning: API key missing; falling back to non-Claude extraction.", err=True)
+            else:
+                try:
+                    claude_client = ClaudeClient(
+                        api_key=config.api_key,
+                        model=config.model.model_name,
+                        max_tokens=config.model.max_tokens,
+                        temperature=config.model.temperature,
+                    )
+                except Exception as error:
+                    click.echo(
+                        f"Warning: Claude extractor unavailable ({error}); using local extraction only.",
+                        err=True,
+                    )
+
+        extractor = ConceptExtractor(
+            claude_client=claude_client,
+            use_claude=bool(claude_client),
+        )
+        ingestor = RepoIngestor(state_manager=state_manager, extractor=extractor)
+
+        result = ingestor.ingest(
+            source=source,
+            clone_root=clone_root,
+            max_files=max_files,
+            max_file_size=max_file_size,
+            max_chars_per_file=max_chars,
+        )
+
+        click.echo(result.summary())
+        if result.errors:
+            click.echo("Ingestion completed with some file-level errors.", err=True)
+    except Exception as error:
+        click.echo(f"Error: {error}", err=True)
+        if ctx.obj['verbose']:
+            import traceback
+            traceback.print_exc()
+    finally:
+        state_manager.close()
 
 
 @main.command()
